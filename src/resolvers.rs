@@ -371,8 +371,9 @@ pub fn r_gentoo_livegui() -> Result<Resolved> {
 
 pub fn r_omarchy() -> Result<Resolved> {
     // The releases atom feed avoids GitHub API rate limits; first entry = newest.
-    let atom = http_get("https://github.com/basecamp/omarchy/releases.atom")?;
-    let tag = Regex::new(r"/releases/tag/v?([\d.]+)")?
+    // The closing quote skips pre-releases like v4.6.0-rc2, which have no x86 ISO under the bare version.
+    let atom = http_get("https://github.com/omacom/omarchy/releases.atom")?;
+    let tag = Regex::new(r#"/releases/tag/v?([\d.]+)""#)?
         .captures(&atom)
         .ok_or_else(|| anyhow!("could not find latest Omarchy release"))?[1]
         .to_string();
