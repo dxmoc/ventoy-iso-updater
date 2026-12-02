@@ -197,7 +197,10 @@ struct Room {
 impl Room {
     fn of(dest: &Path, manifest: &Manifest) -> Option<Room> {
         // A dry run does not create dest, so ask the nearest folder that exists.
-        let dir = dest.ancestors().find(|p| p.is_dir())?;
+        let dir = dest
+            .ancestors()
+            .map(crate::download::or_cwd)
+            .find(|p| p.is_dir())?;
         Some(Room {
             free: crate::download::free_space(dir)?,
             total: crate::drives::mount_total(&dir.to_string_lossy()),
@@ -546,6 +549,12 @@ pub fn choose_windows(already: &HashSet<&str>, args: &mut Args) -> Vec<&'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative --dest that does not exist yet is measured in the current dir.
+    #[test]
+    fn room_of_missing_relative_dest() {
+        assert!(Room::of(Path::new("no-such-stick-dir"), &Manifest::new()).is_some());
+    }
 
     #[test]
     fn ranges() {

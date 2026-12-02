@@ -94,12 +94,17 @@ fn part_of(dest: &Path) -> PathBuf {
 }
 
 /// Bytes free for the caller on the volume holding `dir`; None if unknown.
-pub(crate) fn free_space(dir: &Path) -> Option<u64> {
-    let dir = if dir.as_os_str().is_empty() {
+/// The parent of a one-word relative path is "", which means the current dir.
+pub(crate) fn or_cwd(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
-    };
+    }
+}
+
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
+    let dir = or_cwd(dir);
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
