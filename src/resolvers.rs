@@ -391,7 +391,11 @@ pub fn sf_download(proj: &str, rel_path: &str) -> String {
 }
 
 fn sourceforge_rss(proj: &str, path: &str, iso_regex: &str) -> Result<Resolved> {
-    let rss = http_get(&format!(
+    sourceforge_rss_with(&|u| http_get(u), proj, path, iso_regex)
+}
+
+pub fn sourceforge_rss_with(get: Get, proj: &str, path: &str, iso_regex: &str) -> Result<Resolved> {
+    let rss = get(&format!(
         "https://sourceforge.net/projects/{proj}/rss?path={path}"
     ))?;
     let want = Regex::new(&format!("{iso_regex}/download"))?;
@@ -663,7 +667,13 @@ pub fn r_alpine() -> Result<Resolved> {
 }
 
 pub fn r_mxlinux() -> Result<Resolved> {
-    sourceforge_rss("mx-linux", "/", r"MX-[\d.]+(?:_[A-Za-z]+)?_x64\.iso")
+    mxlinux_with(&|u| http_get(u))
+}
+
+/// The Final Xfce edition only: the project-wide feed also lists monthly
+/// snapshots, the KDE/Fluxbox editions, community respins and Old/ copies.
+pub fn mxlinux_with(get: Get) -> Result<Resolved> {
+    sourceforge_rss_with(get, "mx-linux", "/Final/Xfce", r"/MX-[\d.]+_Xfce_x64\.iso")
 }
 
 pub fn r_slackware() -> Result<Resolved> {
@@ -845,6 +855,33 @@ mod tests {
         assert_eq!(
             sorted_desc(v(&["15.6", "16.0", "15.10"])),
             v(&["16.0", "15.10", "15.6"])
+        );
+    }
+
+    #[test]
+    fn mxlinux_picks_final_xfce_not_newest_upload() {
+        // Feed order as served by SourceForge: newest upload first.
+        let rss = [
+            "Snapshots/MX-25.3_November_x64.iso",
+            "Final/Xfce/MX-25.3_Xfce_ahs_x64.iso",
+            "Final/KDE/MX-25.3_KDE_x64.iso",
+            "Final/Xfce/MX-25.3_Xfce_x64.iso",
+            "Old/MX-25.2/Xfce/MX-25.2_Xfce_x64.iso",
+        ]
+        .iter()
+        .map(|p| {
+            format!("<link>https://sourceforge.net/projects/mx-linux/files/{p}/download</link>\n")
+        })
+        .collect::<String>();
+        let got = mxlinux_with(&|u| {
+            assert!(u.ends_with("rss?path=/Final/Xfce"), "{u}");
+            Ok(rss.clone())
+        })
+        .unwrap();
+        assert_eq!(got.name, "MX-25.3_Xfce_x64.iso");
+        assert_eq!(
+            got.url,
+            "https://sourceforge.net/projects/mx-linux/files/Final/Xfce/MX-25.3_Xfce_x64.iso/download"
         );
     }
 }
