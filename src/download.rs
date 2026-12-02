@@ -399,6 +399,20 @@ fn make_room_for_update(
     Ok(())
 }
 
+/// Delete the file a finished download replaced. A name that differs only in
+/// case is the same file on the exFAT/FAT/NTFS of a Ventoy stick -- deleting
+/// it would delete the download.
+fn remove_replaced(dest: &Path, old: Option<&str>, name: &str) -> Result<()> {
+    if let Some(old) = old.filter(|o| !o.eq_ignore_ascii_case(name)) {
+        let old_path = dest.join(old);
+        if old_path.exists() {
+            fs::remove_file(old_path)?;
+            println!("    {}", dim(&format!("removed old {old}")));
+        }
+    }
+    Ok(())
+}
+
 /// Update-check -> (mirror race) -> checksum -> download -> record.
 /// Under --dry-run it stops after the check and reports what it would do.
 /// `checked` is a check_update() result the caller already has.
@@ -504,13 +518,7 @@ pub fn fetch_tracked(
             free_space(dest),
         )?;
         download(&url, &path, expected.as_deref())?;
-        if let Some(old) = old.as_deref().filter(|&o| o != name) {
-            let old_path = dest.join(old);
-            if old_path.exists() {
-                fs::remove_file(old_path)?;
-                println!("    {}", dim(&format!("removed old {old}")));
-            }
-        }
+        remove_replaced(dest, old.as_deref(), name)?;
         let how = match (&expected, args.no_verify) {
             (Some(_), _) => "sha256 verified",
             (None, true) => "not verified (--no-verify)",
@@ -777,5 +785,21 @@ mod tests {
         make_room_for_update(&d, Some("x-1.iso"), &new, Some(150), None).unwrap();
         assert!(old.exists());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn case_only_rename_keeps_the_download() {
+        let d = std::env::temp_dir().join(format!("vi_replaced_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        // On the stick "foo-1.iso" and "Foo-1.iso" are one entry: the download.
+        fs::write(d.join("Foo-1.iso"), b"new").unwrap();
+        remove_replaced(&d, Some("Foo-1.iso"), "foo-1.iso").unwrap();
+        assert!(d.join("Foo-1.iso").exists());
+        // A genuinely different old version is still removed.
+        fs::write(d.join("foo-0.iso"), b"old").unwrap();
+        remove_replaced(&d, Some("foo-0.iso"), "foo-1.iso").unwrap();
+        assert!(!d.join("foo-0.iso").exists());
+        fs::remove_dir_all(d).unwrap();
     }
 }
