@@ -52,6 +52,15 @@ fn progress(done: u64, total: Option<u64>, bps: f64, last: bool) {
     let _ = io::stdout().flush();
 }
 
+/// "45s", "4m 05s", "1h 02m".
+fn fmt_duration(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// A filename from upstream (listing, API, URL) must stay one plain entry in
 /// the target folder: "a/../../x.iso" or "C:x.iso" would write elsewhere.
 pub fn check_name(name: &str) -> Result<()> {
@@ -561,6 +570,7 @@ pub fn fetch_tracked(
         )?;
         // A mirror that passed the 2 s test but then throttles hands the .part on
         // to the next one; the last candidate runs unwatched.
+        let started = Instant::now();
         let mut i = 0;
         let url = loop {
             let (url, bps) = ranked[i].clone();
@@ -601,7 +611,11 @@ pub fn fetch_tracked(
             (None, false) => "size checked, no published checksum",
         };
         let size = fs::metadata(&path)?.len() as f64 / (1u64 << 30) as f64;
-        println!("    {}", green(&format!("done ({size:.2} GiB), {how}")));
+        let took = fmt_duration(started.elapsed().as_secs());
+        println!(
+            "    {}",
+            green(&format!("done ({size:.2} GiB in {took}), {how}"))
+        );
         manifest::try_record_version(dest, manifest, key, &url, name, meta.as_ref())?;
         Ok(())
     })();
@@ -758,6 +772,13 @@ mod tests {
         assert!(download_with("u", &dest, None, short, |_| None).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"done");
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_duration(45), "45s");
+        assert_eq!(fmt_duration(245), "4m 05s");
+        assert_eq!(fmt_duration(3720), "1h 02m");
     }
 
     /// A mirror that falls below the floor hands its .part on; the next one resumes it.
