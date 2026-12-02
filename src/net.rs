@@ -412,15 +412,16 @@ fn measure_speed(url: &str) -> f64 {
 }
 
 /// Speed-test each candidate in turn (in parallel they would compete for the
-/// same bandwidth) and return the fastest; the first if none responds.
-pub fn fastest_mirror(urls: &[String]) -> String {
+/// same bandwidth) and return them fastest first with bytes/sec; on a tie
+/// (none responds) the given order stays.
+pub fn ranked_mirrors(urls: &[String]) -> Vec<(String, f64)> {
     let mut seen = BTreeSet::new();
     let urls: Vec<&String> = urls
         .iter()
         .filter(|u| !u.is_empty() && seen.insert(*u))
         .collect();
     if urls.len() <= 1 {
-        return urls.first().map(|u| u.to_string()).unwrap_or_default();
+        return urls.iter().map(|u| (u.to_string(), 0.0)).collect();
     }
     // Up to SPEEDTEST_SECONDS per host: say so while it runs, then overwrite.
     let tty = std::io::stdout().is_terminal();
@@ -428,13 +429,12 @@ pub fn fastest_mirror(urls: &[String]) -> String {
         print!("    mirror: speed-testing {} hosts...\r", urls.len());
         let _ = std::io::stdout().flush();
     }
-    let (mut best, mut best_bps) = (urls[0], -1.0);
-    for u in &urls {
-        let bps = measure_speed(u);
-        if bps > best_bps {
-            (best, best_bps) = (u, bps);
-        }
-    }
+    let mut ranked: Vec<(String, f64)> = urls
+        .iter()
+        .map(|u| (u.to_string(), measure_speed(u)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1)); // stable: ties keep the given order
+    let (best, best_bps) = (&ranked[0].0, ranked[0].1);
     let host = host_of(best);
     if best_bps > 0.0 {
         let mbit = best_bps * 8.0 / 1e6;
@@ -450,7 +450,7 @@ pub fn fastest_mirror(urls: &[String]) -> String {
     } else {
         println!("    mirror: none answered the speed test, using {host}");
     }
-    best.clone()
+    ranked
 }
 
 /// Sort key from the dotted version runs in a name, so 13.01 > 12.03.

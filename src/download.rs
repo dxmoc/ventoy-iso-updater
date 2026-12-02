@@ -148,12 +148,46 @@ pub fn download(url: &str, dest: &Path, sha256: Option<&str>) -> Result<()> {
     download_with(url, dest, sha256, net::open_stream, free_space)
 }
 
+/// The mirror fell below `min_bps` for a whole window; its .part stays for the next one.
+#[derive(Debug)]
+pub struct SlowMirror;
+impl std::fmt::Display for SlowMirror {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("mirror slowed down")
+    }
+}
+impl std::error::Error for SlowMirror {}
+
+/// Seconds of throughput averaged before a mirror is judged too slow.
+const SLOW_WINDOW: f64 = if cfg!(test) { 0.3 } else { 15.0 };
+
+/// `download`, but gives up with `SlowMirror` once a window averages below `min_bps`.
+pub fn download_watched(
+    url: &str,
+    dest: &Path,
+    sha256: Option<&str>,
+    min_bps: Option<f64>,
+) -> Result<()> {
+    download_inner(url, dest, sha256, net::open_stream, free_space, min_bps)
+}
+
 fn download_with(
     url: &str,
     dest: &Path,
     sha256: Option<&str>,
     open: impl Fn(&str, u64) -> Result<Stream>,
     free: impl FnOnce(&Path) -> Option<u64>,
+) -> Result<()> {
+    download_inner(url, dest, sha256, open, free, None)
+}
+
+fn download_inner(
+    url: &str,
+    dest: &Path,
+    sha256: Option<&str>,
+    open: impl Fn(&str, u64) -> Result<Stream>,
+    free: impl FnOnce(&Path) -> Option<u64>,
+    min_bps: Option<f64>,
 ) -> Result<()> {
     let part = part_of(dest);
     let mut resume_from = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -212,6 +246,7 @@ fn download_with(
 
     let start = Instant::now();
     let (mut last_t, mut last_b) = (start, done);
+    let (mut win_t, mut win_b) = (start, done);
     {
         let mut f = if append {
             OpenOptions::new().append(true).open(&part)?
@@ -230,6 +265,17 @@ fn download_with(
             if dt >= 0.5 {
                 progress(done, total, (done - last_b) as f64 / dt, false);
                 (last_t, last_b) = (Instant::now(), done);
+            }
+            let wt = win_t.elapsed().as_secs_f64();
+            if let Some(min) = min_bps
+                && wt >= SLOW_WINDOW
+            {
+                let bps = (done - win_b) as f64 / wt;
+                if bps < min {
+                    progress(done, total, bps, true);
+                    bail!(SlowMirror);
+                }
+                (win_t, win_b) = (Instant::now(), done);
             }
         }
     }
@@ -481,12 +527,13 @@ pub fn fetch_tracked(
     }
     let res = (|| -> Result<()> {
         let primary = url;
-        let mut url = url.to_string();
+        // Fastest first, with the measured speed; the primary alone is untested (0).
+        let mut ranked = vec![(url.to_string(), 0.0)];
         if !mirrors.is_empty() && !args.no_mirror_test {
-            let all: Vec<String> = std::iter::once(url.clone())
+            let all: Vec<String> = std::iter::once(url.to_string())
                 .chain(mirrors.iter().cloned())
                 .collect();
-            url = net::fastest_mirror(&all);
+            ranked = net::ranked_mirrors(&all);
         }
         // The checksum comes from the primary, not from the mirror that won:
         // the mirror lists include third-party hosts, and a sums file next to a
@@ -498,16 +545,6 @@ pub fn fetch_tracked(
         } else {
             net::remote_sha256(primary, name)
         };
-        if let Some(exp) = &expected
-            && url != primary
-            && net::remote_sha256(&url, name).is_some_and(|theirs| &theirs != exp)
-        {
-            println!(
-                "    {} lists a different checksum (stale?) -- using the primary",
-                net::host_of(&url)
-            );
-            url = primary.to_string();
-        }
         let path = dest.join(name);
         // A .part always resumes: for a fixed-name image it is almost always an
         // interrupted attempt at this very build, and throwing it away would
@@ -522,7 +559,41 @@ pub fn fetch_tracked(
             meta.as_ref().and_then(|m| m.size),
             free_space(dest),
         )?;
-        download(&url, &path, expected.as_deref())?;
+        // A mirror that passed the 2 s test but then throttles hands the .part on
+        // to the next one; the last candidate runs unwatched.
+        let mut i = 0;
+        let url = loop {
+            let (url, bps) = ranked[i].clone();
+            if let Some(exp) = &expected
+                && url != primary
+                && net::remote_sha256(&url, name).is_some_and(|theirs| &theirs != exp)
+            {
+                println!(
+                    "    {} lists a different checksum (stale?) -- skipping it",
+                    net::host_of(&url)
+                );
+                ranked.remove(i); // never the primary, so the list stays non-empty
+                i = i.min(ranked.len() - 1);
+                continue;
+            }
+            let last = i + 1 == ranked.len();
+            let min = (!last && bps > 0.0).then_some(bps / 3.0);
+            match download_watched(&url, &path, expected.as_deref(), min) {
+                Err(e) if e.is::<SlowMirror>() => {
+                    i += 1;
+                    let msg = format!(
+                        "{} slowed down -- continuing from {}",
+                        net::host_of(&url),
+                        net::host_of(&ranked[i].0)
+                    );
+                    println!("    {}", dim(&msg));
+                }
+                r => {
+                    r?;
+                    break url;
+                }
+            }
+        };
         remove_replaced(dest, old.as_deref(), name)?;
         let how = match (&expected, args.no_verify) {
             (Some(_), _) => "sha256 verified",
@@ -686,6 +757,46 @@ mod tests {
         };
         assert!(download_with("u", &dest, None, short, |_| None).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"done");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A mirror that falls below the floor hands its .part on; the next one resumes it.
+    #[test]
+    fn slow_mirror_hands_part_on() {
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                buf[0] = b'0';
+                Ok(1)
+            }
+        }
+        let d = tmpdir("slow");
+        let dest = d.join("x.iso");
+        let slow = |_: &str, _| {
+            Ok(Stream {
+                content_length: Some(10_000),
+                reader: Box::new(Trickle),
+                ..stream(b"", 200, None)
+            })
+        };
+        let err = download_inner("u", &dest, None, slow, |_| None, Some(1e6)).unwrap_err();
+        assert!(err.is::<SlowMirror>(), "wrong error: {err}");
+        let have = fs::metadata(part_of(&dest)).unwrap().len();
+        assert!(have > 0, "the .part was not kept");
+        download_inner(
+            "u",
+            &dest,
+            None,
+            |_, off| {
+                assert_eq!(off, have);
+                Ok(stream(b"", 416, Some(have)))
+            },
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert!(dest.exists());
         fs::remove_dir_all(d).unwrap();
     }
 
