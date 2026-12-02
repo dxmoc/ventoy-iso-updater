@@ -842,6 +842,16 @@ pub fn stick_size_for(bytes: u64) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+/// Release series an item is pinned to. Ubuntu 24.04 and 26.04 files share a
+/// name family, but each series is its own item, so neither supersedes the other.
+pub fn pinned_series(key: &str) -> Option<&'static str> {
+    match key {
+        "ubuntu_desk24" | "ubuntu_srv24" => Some("24.04"),
+        "ubuntu_desk26" | "ubuntu_srv26" => Some("26.04"),
+        _ => None,
+    }
+}
+
 /// Tried first within their category when space is short: the beginner
 /// desktops, the plain servers, the everyday rescue tools. The rest follows
 /// in catalog order.

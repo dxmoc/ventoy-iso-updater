@@ -97,6 +97,16 @@ fn version_tokens(rgx: &Regex, name: &str) -> Option<Vec<Vec<u64>>> {
     )
 }
 
+/// Whether a file's version starts with the series its item is pinned to
+/// ("24.04" matches 24.04 and 24.04.3); true for items without a pin.
+fn in_series(tok: &[Vec<u64>], series: Option<&str>) -> bool {
+    let Some(series) = series else {
+        return true;
+    };
+    let want: Vec<u64> = series.split('.').filter_map(|n| n.parse().ok()).collect();
+    tok.first().is_some_and(|t| t.starts_with(&want))
+}
+
 /// How many leading version numbers two token lists agree on -- used to pick
 /// the closest relative when several items claim the same file.
 fn shared_prefix(a: &[Vec<u64>], b: &[Vec<u64>]) -> usize {
@@ -215,6 +225,9 @@ fn find_superseded(
                 .iter()
                 .filter_map(|(k, rgx)| {
                     let tok = version_tokens(rgx, base)?;
+                    if !in_series(&tok, catalog::pinned_series(k)) {
+                        return None;
+                    }
                     let cur = version_tokens(rgx, &current[*k].1)?;
                     (tok < cur).then(|| (shared_prefix(&tok, &cur), k.as_str()))
                 })
@@ -484,6 +497,34 @@ mod tests {
         )];
         let current = current_files(&manifest, &resolved, &[]);
         assert!(find_superseded(&d, &manifest, &current).is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// Only 26.04 is selected and 24.04 has no record: the 24.04 ISO belongs to
+    /// the separate 24.04 LTS item, not to 26.04 as an old version.
+    #[test]
+    fn other_ubuntu_series_is_not_superseded() {
+        let d = std::env::temp_dir().join(format!("vi_cleanup_series_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for f in [
+            "ubuntu-24.04.3-desktop-amd64.iso",
+            "ubuntu-26.04-desktop-amd64.iso",
+            "ubuntu-24.04-live-server-amd64.iso",
+            "ubuntu-26.04-live-server-amd64.iso",
+            "ubuntu-26.04.1-live-server-amd64.iso",
+        ] {
+            fs::write(d.join(f), b"xx").unwrap();
+        }
+        let current = cur(&[
+            ("ubuntu_desk26", "ubuntu-26.04-desktop-amd64.iso"),
+            ("ubuntu_srv26", "ubuntu-26.04.1-live-server-amd64.iso"),
+        ]);
+        let found: Vec<String> = find_superseded(&d, &Manifest::new(), &current)
+            .into_iter()
+            .map(|o| o.1)
+            .collect();
+        // The 26.04 point release still supersedes its own series.
+        assert_eq!(found, ["ubuntu-26.04-live-server-amd64.iso"]);
         fs::remove_dir_all(d).unwrap();
     }
 }
